@@ -648,6 +648,12 @@ pub(crate) struct InnerCommandEncoder {
     pub(crate) api: EncodingApi,
 
     pub(crate) label: String,
+
+    /// Metal: the open raw command buffer holds an inline timed pass's counter writes. A
+    /// query resolve closes it first, so the resolve reads those slots from a later native
+    /// command buffer (the counter-slot reuse fix of d2e2a21a0), while the timed passes
+    /// themselves share one command buffer.
+    pub(crate) open_timestamp_writes: bool,
 }
 
 impl InnerCommandEncoder {
@@ -725,6 +731,7 @@ impl InnerCommandEncoder {
     pub(crate) fn close_and_insert_at(&mut self, index: usize) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
+        self.open_timestamp_writes = false;
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -746,6 +753,7 @@ impl InnerCommandEncoder {
     pub(crate) fn close(&mut self) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
+        self.open_timestamp_writes = false;
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -764,7 +772,16 @@ impl InnerCommandEncoder {
     /// On return, the underlying hal encoder is closed.
     ///
     /// [l]: InnerCommandEncoder::list
+    /// Drop the open command buffer without submitting it. For a buffer that recorded nothing.
+    pub(crate) fn discard_open(&mut self) {
+        assert!(self.is_open);
+        self.is_open = false;
+        self.open_timestamp_writes = false;
+        unsafe { self.raw.discard_encoding() };
+    }
+
     fn close_if_open(&mut self) -> Result<(), DeviceError> {
+        self.open_timestamp_writes = false;
         if self.is_open {
             self.is_open = false;
             let cmd_buf =
@@ -780,7 +797,9 @@ impl InnerCommandEncoder {
     /// If the command encoder was already open, does nothing.
     ///
     /// In both cases, returns a reference to the raw encoder.
-    fn open_if_closed(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+    pub(crate) fn open_if_closed(
+        &mut self,
+    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
         if !self.is_open {
             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
             unsafe { self.raw.begin_encoding(hal_label) }
@@ -967,6 +986,7 @@ impl CommandEncoder {
                         is_open: false,
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
+                        open_timestamp_writes: false,
                     },
                     trackers: Tracker::new(
                         device.ordered_buffer_usages,
@@ -1007,6 +1027,7 @@ impl CommandEncoder {
     pub(crate) fn validate_pass_timestamp_writes<E>(
         device: &Device,
         timestamp_writes: &PassTimestampWrites<Fallible<QuerySet>>,
+        render_pass: bool,
     ) -> Result<ArcPassTimestampWrites, E>
     where
         E: From<TimestampWritesError>
@@ -1019,24 +1040,29 @@ impl CommandEncoder {
             ref query_set,
             beginning_of_pass_write_index,
             end_of_pass_write_index,
+            render_stage_write_indices,
         } = timestamp_writes;
 
         device.require_features(wgt::Features::TIMESTAMP_QUERY)?;
+        if render_stage_write_indices.is_some() {
+            device.require_features(wgt::Features::TIMESTAMP_QUERY_RENDER_STAGES)?;
+            if !render_pass || beginning_of_pass_write_index.is_none() || end_of_pass_write_index.is_none() {
+                return Err(TimestampWritesError::RenderStagesRequireCompleteRenderPass.into());
+            }
+        }
 
         let query_set = query_set.clone().get()?;
 
         query_set.same_device(device)?;
 
-        for idx in [beginning_of_pass_write_index, end_of_pass_write_index]
-            .into_iter()
-            .flatten()
-        {
+        let indices = [beginning_of_pass_write_index, end_of_pass_write_index,
+            render_stage_write_indices.map(|s| s.end_of_vertex),
+            render_stage_write_indices.map(|s| s.beginning_of_fragment)];
+        for (position, idx) in indices.into_iter().enumerate() {
+            let Some(idx) = idx else { continue; };
             query_set.validate_query(SimplifiedQueryType::Timestamp, idx, None)?;
-        }
-
-        if let Some((begin, end)) = beginning_of_pass_write_index.zip(end_of_pass_write_index) {
-            if begin == end {
-                return Err(TimestampWritesError::IndicesEqual { idx: begin }.into());
+            if indices[..position].contains(&Some(idx)) {
+                return Err(TimestampWritesError::IndicesEqual { idx }.into());
             }
         }
 
@@ -1051,6 +1077,7 @@ impl CommandEncoder {
             query_set,
             beginning_of_pass_write_index,
             end_of_pass_write_index,
+            render_stage_write_indices,
         })
     }
 
@@ -1156,7 +1183,16 @@ impl CommandEncoder {
             );
         }
 
-        for command in commands {
+        // TrackPaint patch: on Metal, consecutive compute passes with no command between them
+        // are encoded as one pass (see `merge_inline_compute_passes`).
+        let merge_compute_passes = device.backend() == wgt::Backend::Metal;
+        let mut commands = commands.into_iter().peekable();
+        while let Some(mut command) = commands.next() {
+            if merge_compute_passes
+                && cmd_buf_data.texture_memory_actions.has_no_discards()
+            {
+                merge_inline_compute_passes(&mut command, &mut commands);
+            }
             if matches!(
                 command,
                 ArcCommand::RunRenderPass { .. }
@@ -1516,6 +1552,66 @@ pub struct BasePass<C, E> {
     pub immediates_data: Vec<u32>,
 }
 
+/// TrackPaint patch: appends every immediately following compute pass to `command` when it is a
+/// compute pass, so they are encoded as one pass. On Metal an inline compute pass (see
+/// `compute::encode_compute_pass`) only differs from its neighbour by a new Metal compute
+/// encoder, a fresh binder, usage scope and intermediate tracker, and a tracker merge; Metal's
+/// tracked hazard mode orders dependent dispatches inside one serial encoder exactly as across
+/// encoders, and wgpu-core validates usage per dispatch, not per pass. Only passes made of
+/// bind/pipeline/dispatch/debug-marker commands without timestamp writes are merged: dynamic
+/// offsets and debug strings are consumed in command order, so concatenating them preserves
+/// every command's operands. The merged pass keeps the first pass's label.
+fn merge_inline_compute_passes<I: Iterator<Item = ArcCommand>>(
+    command: &mut ArcCommand,
+    following: &mut core::iter::Peekable<I>,
+) {
+    fn mergeable(pass: &BasePass<ArcComputeCommand, Infallible>) -> bool {
+        pass.immediates_data.is_empty()
+            && pass.commands.iter().all(|command| {
+                matches!(
+                    command,
+                    ArcComputeCommand::SetBindGroup { .. }
+                        | ArcComputeCommand::SetPipeline(_)
+                        | ArcComputeCommand::DispatchWorkgroups(_)
+                        | ArcComputeCommand::PushDebugGroup { .. }
+                        | ArcComputeCommand::PopDebugGroup
+                        | ArcComputeCommand::InsertDebugMarker { .. }
+                )
+            })
+    }
+    let ArcCommand::RunComputePass {
+        pass,
+        timestamp_writes: None,
+    } = command
+    else {
+        return;
+    };
+    if !mergeable(pass) {
+        return;
+    }
+    while let Some(ArcCommand::RunComputePass {
+        pass: next,
+        timestamp_writes: None,
+    }) = following.peek()
+    {
+        if !mergeable(next) {
+            break;
+        }
+        let Some(ArcCommand::RunComputePass { pass: next, .. }) = following.next() else {
+            unreachable!("peeked a compute pass");
+        };
+        let BasePass {
+            commands,
+            dynamic_offsets,
+            string_data,
+            ..
+        } = next;
+        pass.commands.extend(commands);
+        pass.dynamic_offsets.extend(dynamic_offsets);
+        pass.string_data.extend(string_data);
+    }
+}
+
 impl<C: Clone, E: Clone> BasePass<C, E> {
     fn new(label: &Label) -> Self {
         Self {
@@ -1794,12 +1890,14 @@ pub enum TimestampWritesError {
     IndicesEqual { idx: u32 },
     #[error("no begin or end indices were specified for pass timestamp writes, expected at least one to be set")]
     IndicesMissing,
+    #[error("stage timestamps require a render pass with both outer timestamp indices")]
+    RenderStagesRequireCompleteRenderPass,
 }
 
 impl WebGpuError for TimestampWritesError {
     fn webgpu_error_type(&self) -> ErrorType {
         match self {
-            Self::IndicesEqual { .. } | Self::IndicesMissing => ErrorType::Validation,
+            Self::IndicesEqual { .. } | Self::IndicesMissing | Self::RenderStagesRequireCompleteRenderPass => ErrorType::Validation,
         }
     }
 }

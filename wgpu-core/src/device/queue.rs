@@ -473,6 +473,7 @@ impl PendingWrites {
                     is_open: false,
                     api: crate::command::EncodingApi::InternalUse,
                     label: "(wgpu internal) PendingWrites command encoder".into(),
+                    open_timestamp_writes: false,
                 },
                 trackers: Tracker::new(device.ordered_buffer_usages, device.ordered_texture_usages),
                 temp_resources: mem::take(&mut self.temp_resources),
@@ -1455,18 +1456,20 @@ impl Queue {
 
                         //Note: locking the trackers has to be done after the storages
                         let mut trackers = self.device.trackers.lock();
-                        if let Err(e) =
-                            baked.initialize_buffer_memory(&mut trackers, &submission.snatch_guard)
+                        let buffer_clears = match baked
+                            .initialize_buffer_memory(&mut trackers, &submission.snatch_guard)
                         {
-                            break 'error Err(e.into());
-                        }
-                        if let Err(e) = baked.initialize_texture_memory(
+                            Ok(recorded) => recorded,
+                            Err(e) => break 'error Err(e.into()),
+                        };
+                        let texture_clears = match baked.initialize_texture_memory(
                             &mut trackers,
                             &self.device,
                             &submission.snatch_guard,
                         ) {
-                            break 'error Err(e.into());
-                        }
+                            Ok(recorded) => recorded,
+                            Err(e) => break 'error Err(e.into()),
+                        };
 
                         //Note: stateless trackers are not merged:
                         // device already knows these resources exist.
@@ -1477,7 +1480,16 @@ impl Queue {
                             &submission.snatch_guard,
                         );
 
-                        if let Err(e) = baked.encoder.close_and_push_front() {
+                        // Metal records no barrier (`transition_*` are empty in wgpu-hal's Metal
+                        // backend), so a Transit buffer without a memory-initialization clear is
+                        // empty: drop it instead of committing an empty native command buffer
+                        // (Neko quick slider route: about 870 per second, almost all empty).
+                        if self.device.backend() == wgt::Backend::Metal
+                            && !buffer_clears
+                            && !texture_clears
+                        {
+                            baked.encoder.discard_open();
+                        } else if let Err(e) = baked.encoder.close_and_push_front() {
                             break 'error Err(e.into());
                         }
 

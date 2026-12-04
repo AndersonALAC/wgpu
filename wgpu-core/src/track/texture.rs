@@ -183,11 +183,6 @@ impl TextureStateSet {
         }
     }
 
-    fn clear(&mut self) {
-        self.simple.clear();
-        self.complex.clear();
-    }
-
     fn set_size(&mut self, size: usize) {
         self.simple.resize(size, TextureUses::UNINITIALIZED);
     }
@@ -285,7 +280,8 @@ impl TextureUsageScope {
     }
 
     pub fn clear(&mut self) {
-        self.set.clear();
+        // TrackPaint patch: keep `simple` sized; unowned entries are overwritten on insert.
+        self.set.complex.clear();
         self.metadata.clear();
     }
 
@@ -432,6 +428,14 @@ pub(crate) struct TextureTracker {
 }
 
 impl TextureTracker {
+    /// TrackPaint patch: empty the tracker while retaining its sized tables for reuse.
+    pub(crate) fn reset_retaining_tables(&mut self) {
+        self.start_set.complex.clear();
+        self.end_set.complex.clear();
+        self.metadata.clear();
+        self.temp.clear();
+    }
+
     pub fn new(ordered_uses_mask: TextureUses) -> Self {
         Self {
             start_set: TextureStateSet::new(),

@@ -19,6 +19,13 @@ pub(super) struct ResourceMetadata<T: Clone> {
 
     /// A vector holding clones of members' `T`s.
     resources: Vec<Option<T>>,
+
+    /// TrackPaint patch: indices that became owned since the last `clear`, so a reset touches
+    /// only them rather than every entry up to the device's high-water resource index.
+    /// Long-lived trackers that are never cleared stop recording once the list would exceed
+    /// the table (`touched_overflow`); their next `clear`, if any, scans the bitset instead.
+    touched: Vec<usize>,
+    touched_overflow: bool,
 }
 
 impl<T: Clone> ResourceMetadata<T> {
@@ -26,6 +33,8 @@ impl<T: Clone> ResourceMetadata<T> {
         Self {
             owned: BitVec::default(),
             resources: Vec::new(),
+            touched: Vec::new(),
+            touched_overflow: false,
         }
     }
 
@@ -34,9 +43,28 @@ impl<T: Clone> ResourceMetadata<T> {
         resize_bitvec(&mut self.owned, size);
     }
 
+    /// TrackPaint patch: reset only occupied entries and keep the table length.
+    ///
+    /// Tables are sized to the device's high-water resource index. Truncating them made every
+    /// pooled reuse rewrite (and every clear drop-check) the whole table, an O(live resources)
+    /// cost per compute pass. Entries outside `owned` are never read.
     pub(super) fn clear(&mut self) {
-        self.resources.clear();
-        self.owned.fill(false);
+        if self.touched_overflow {
+            let owned = core::mem::take(&mut self.owned);
+            for index in iterate_bitvec_indices(&owned) {
+                self.resources[index] = None;
+            }
+            self.owned = owned;
+            self.owned.fill(false);
+            self.touched_overflow = false;
+            return;
+        }
+        for index in self.touched.drain(..) {
+            // `owned` and `resources` are resized together; an index removed since it was
+            // touched is already `None`/unowned.
+            self.resources[index] = None;
+            self.owned.set(index, false);
+        }
     }
 
     /// Ensures a given index is in bounds for all arrays and does
@@ -90,6 +118,14 @@ impl<T: Clone> ResourceMetadata<T> {
     /// existing tables. See `tracker_assert_in_bounds`.
     #[inline(always)]
     pub(super) unsafe fn insert(&mut self, index: usize, resource: T) -> &T {
+        if !self.touched_overflow && !unsafe { self.owned.get(index).unwrap_unchecked() } {
+            if self.touched.len() >= self.resources.len().max(64) {
+                self.touched_overflow = true;
+                self.touched = Vec::new();
+            } else {
+                self.touched.push(index);
+            }
+        }
         self.owned.set(index, true);
         let resource_dst = unsafe { self.resources.get_unchecked_mut(index) };
         resource_dst.insert(resource)

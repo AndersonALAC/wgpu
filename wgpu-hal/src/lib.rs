@@ -2866,6 +2866,8 @@ pub struct PassTimestampWrites<'a, Q: DynQuerySet + ?Sized> {
     pub query_set: &'a Q,
     pub beginning_of_pass_write_index: Option<u32>,
     pub end_of_pass_write_index: Option<u32>,
+    /// Optional vertex-end and fragment-begin samples; render passes only.
+    pub render_stage_write_indices: Option<wgt::RenderStageTimestampIndices>,
 }
 
 #[derive(Clone, Debug)]

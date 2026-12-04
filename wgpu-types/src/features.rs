@@ -1505,6 +1505,12 @@ bitflags_array! {
     #[cfg_attr(feature = "serde", serde(transparent))]
     #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
     pub struct FeaturesWebGPU features_webgpu {
+        /// Native render-stage timestamp boundaries, currently Metal AtStageBoundary.
+        /// Stored in the second feature word because the first native word is full;
+        /// explicitly excluded from the WebGPU mask. Requires TIMESTAMP_QUERY.
+        #[name("wgpu-timestamp-query-render-stages")]
+        const TIMESTAMP_QUERY_RENDER_STAGES = 1 << 63;
+
         // API:
 
         /// By default, polygon depth is clipped to 0-1 range before/during rasterization.
@@ -1837,7 +1843,7 @@ impl Features {
     pub const fn all_webgpu_mask() -> Self {
         Self::from_bits_truncate(FeatureBits([
             FeaturesWGPU::empty().bits(),
-            FeaturesWebGPU::all().bits(),
+            FeaturesWebGPU::all().bits() & !FeaturesWebGPU::TIMESTAMP_QUERY_RENDER_STAGES.bits(),
         ]))
     }
 
@@ -1846,7 +1852,7 @@ impl Features {
     pub const fn all_native_mask() -> Self {
         Self::from_bits_truncate(FeatureBits([
             FeaturesWGPU::all().bits(),
-            FeaturesWebGPU::empty().bits(),
+            FeaturesWebGPU::TIMESTAMP_QUERY_RENDER_STAGES.bits(),
         ]))
     }
 

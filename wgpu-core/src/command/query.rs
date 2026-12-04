@@ -48,6 +48,7 @@ pub(super) fn record_pass_timestamp_writes(
         .beginning_of_pass_write_index
         .into_iter()
         .chain(tw.end_of_pass_write_index)
+        .chain(tw.render_stage_write_indices.into_iter().flat_map(|s| [s.end_of_vertex, s.beginning_of_fragment]))
     {
         record_query_write(query_set_writes, &tw.query_set, index);
     }
@@ -571,6 +572,11 @@ pub(super) fn resolve_query_set(
             MemoryInitKind::ImplicitlyInitialized,
         ));
 
+    if state.raw_encoder.open_timestamp_writes {
+        // Inline Metal timed passes wrote counters into the open command buffer; resolve
+        // them from a later one (see `InnerCommandEncoder::open_timestamp_writes`).
+        state.raw_encoder.close_if_open()?;
+    }
     let raw_encoder = state.raw_encoder.open_if_closed()?;
     let raw_dst_buffer = dst_buffer.try_raw(state.snatch_guard)?;
     unsafe {

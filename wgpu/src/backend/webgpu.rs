@@ -3226,6 +3226,8 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         &self,
         desc: &crate::RenderPassDescriptor<'_>,
     ) -> dispatch::DispatchRenderPass {
+        assert!(desc.timestamp_writes.as_ref().is_none_or(|tw| tw.render_stage_write_indices.is_none()),
+            "TIMESTAMP_QUERY_RENDER_STAGES is not supported by WebGPU");
         let mapped_color_attachments = desc
             .color_attachments
             .iter()

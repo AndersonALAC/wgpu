@@ -653,6 +653,13 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
+    /// TrackPaint patch: empty a compute-pass intermediate tracker for reuse. Only its buffer
+    /// and texture trackers are ever populated (see `command::compute`).
+    pub(crate) fn reset_intermediate(&mut self) {
+        self.buffers.reset_retaining_tables();
+        self.textures.reset_retaining_tables();
+    }
+
     pub fn new(
         ordered_buffer_usages: wgt::BufferUses,
         ordered_texture_usages: wgt::TextureUses,

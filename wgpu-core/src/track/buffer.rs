@@ -92,7 +92,7 @@ impl BufferUsageScope {
         self.metadata.tracker_assert_in_bounds(index);
     }
     pub fn clear(&mut self) {
-        self.state.clear();
+        // TrackPaint patch: keep `state` sized; unowned entries are overwritten on insert.
         self.metadata.clear();
     }
 
@@ -290,6 +290,12 @@ pub(crate) struct BufferTracker {
 }
 
 impl BufferTracker {
+    /// TrackPaint patch: empty the tracker while retaining its sized tables for reuse.
+    pub(crate) fn reset_retaining_tables(&mut self) {
+        self.metadata.clear();
+        self.temp.clear();
+    }
+
     pub fn new(ordered_uses_mask: BufferUses) -> Self {
         Self {
             start: Vec::new(),

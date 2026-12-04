@@ -371,6 +371,7 @@ impl crate::Surface for super::Surface {
             }
         }
 
+        let requested = super::drawable_observer().map(|observer| (observer, super::media_time_s()));
         let (drawable, texture) = match autoreleasepool(|_| {
             render_layer
                 .nextDrawable()
@@ -379,6 +380,11 @@ impl crate::Surface for super::Surface {
             Some(pair) => pair,
             None => return Err(crate::SurfaceError::Timeout),
         };
+
+        if let Some((observer, requested_at)) = requested {
+            let drawable_id: usize = unsafe { objc2::msg_send![&*drawable, drawableID] };
+            observer(super::DRAWABLE_ACQUIRED, drawable_id as u64, Retained::as_ptr(&texture) as *const () as u64, requested_at, super::media_time_s(), 0.0, [0.0; 2], "");
+        }
 
         let swapchain_format = self.swapchain_format.read().unwrap();
         let extent = self.extent.read();

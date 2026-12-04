@@ -273,6 +273,8 @@ pub struct Device {
     pub(crate) instance_flags: wgt::InstanceFlags,
     pub(crate) deferred_destroy: Mutex<Vec<DeferredDestroy>>,
     pub(crate) usage_scopes: UsageScopePool,
+    /// TrackPaint patch: reusable compute-pass intermediate trackers (see `Tracker::reset_intermediate`).
+    pub(crate) intermediate_trackers: Mutex<Vec<crate::track::Tracker>>,
     pub(crate) indirect_validation: Option<crate::indirect_validation::IndirectValidation>,
     // Optional so that we can late-initialize this after the queue is created.
     pub(crate) timestamp_normalizer:
@@ -558,6 +560,7 @@ impl Device {
             instance_flags,
             deferred_destroy: Mutex::new(rank::DEVICE_DEFERRED_DESTROY, Vec::new()),
             usage_scopes: Mutex::new(rank::DEVICE_USAGE_SCOPES, Default::default()),
+            intermediate_trackers: Mutex::new(rank::DEVICE_INTERMEDIATE_TRACKERS, Vec::new()),
             timestamp_normalizer: OnceCellOrLock::new(),
             indirect_validation,
         })
@@ -5455,6 +5458,21 @@ impl Device {
             if let Some(texture) = Weak::upgrade(texture) {
                 texture.destroy();
             }
+        }
+    }
+
+    /// TrackPaint patch: a compute pass's intermediate tracker, reused with its sized tables.
+    pub(crate) fn take_intermediate_tracker(&self) -> crate::track::Tracker {
+        self.intermediate_trackers.lock().pop().unwrap_or_else(|| {
+            crate::track::Tracker::new(self.ordered_buffer_usages, self.ordered_texture_usages)
+        })
+    }
+
+    pub(crate) fn return_intermediate_tracker(&self, mut tracker: crate::track::Tracker) {
+        tracker.reset_intermediate();
+        let mut pool = self.intermediate_trackers.lock();
+        if pool.len() < 4 {
+            pool.push(tracker);
         }
     }
 

@@ -1197,6 +1197,8 @@ impl super::CapabilitiesQuery {
             | F::PASSTHROUGH_SHADERS
             | F::EXTERNAL_TEXTURE;
 
+        features.set(F::TIMESTAMP_QUERY_RENDER_STAGES,
+            self.timestamp_query_support.contains(TimestampQuerySupport::STAGE_BOUNDARIES));
         features.set(F::FLOAT32_FILTERABLE, self.supports_float_filtering);
         features.set(F::FLOAT32_BLENDABLE, true);
         features.set(F::INDIRECT_FIRST_INSTANCE, self.indirect_draw_dispatch);

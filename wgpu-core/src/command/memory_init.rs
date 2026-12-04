@@ -44,6 +44,12 @@ impl CommandBufferTextureMemoryActions {
         self.init_actions.drain(..)
     }
 
+    /// TrackPaint patch: true when no earlier command in this encoder discarded a surface, so
+    /// a following compute pass cannot need discard fixups before its body.
+    pub(crate) fn has_no_discards(&self) -> bool {
+        self.discards.is_empty()
+    }
+
     pub(crate) fn discard(&mut self, discard: TextureSurfaceDiscard) {
         self.discards.push(discard);
     }
@@ -162,7 +168,7 @@ impl BakedCommands {
         &mut self,
         device_tracker: &mut DeviceTracker,
         snatch_guard: &SnatchGuard<'_>,
-    ) -> Result<(), DestroyedResourceError> {
+    ) -> Result<bool, DestroyedResourceError> {
         profiling::scope!("initialize_buffer_memory");
 
         // Gather init ranges for each buffer so we can collapse them.
@@ -199,6 +205,8 @@ impl BakedCommands {
             }
         }
 
+        // Each gathered buffer records at least one clear below.
+        let recorded = !uninitialized_ranges_per_buffer.is_empty();
         for (buffer, mut ranges) in uninitialized_ranges_per_buffer.into_values() {
             // Collapse touching ranges.
             ranges.sort_by_key(|r| r.start);
@@ -251,7 +259,7 @@ impl BakedCommands {
                 }
             }
         }
-        Ok(())
+        Ok(recorded)
     }
 
     // inserts all texture initializations that are going to be needed for
@@ -263,8 +271,10 @@ impl BakedCommands {
         device_tracker: &mut DeviceTracker,
         device: &Device,
         snatch_guard: &SnatchGuard<'_>,
-    ) -> Result<(), DestroyedResourceError> {
+    ) -> Result<bool, DestroyedResourceError> {
         profiling::scope!("initialize_texture_memory");
+
+        let mut recorded = false;
 
         let mut ranges: Vec<TextureInitRange> = Vec::new();
         for texture_use in self.texture_memory_actions.drain_init_actions() {
@@ -296,6 +306,7 @@ impl BakedCommands {
             }
 
             // TODO: Could we attempt some range collapsing here?
+            recorded |= !ranges.is_empty();
             for range in ranges.drain(..) {
                 let clear_result = clear_texture(
                     &texture_use.texture,
@@ -333,7 +344,7 @@ impl BakedCommands {
                 .discard(surface_discard.mip_level, surface_discard.layer);
         }
 
-        Ok(())
+        Ok(recorded)
     }
 
     pub(crate) fn process_deferred_query_set_resolves(

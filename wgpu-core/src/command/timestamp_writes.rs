@@ -12,6 +12,8 @@ pub struct PassTimestampWrites<QS = id::QuerySetId> {
     pub beginning_of_pass_write_index: Option<u32>,
     /// The index of the query set at which an end timestamp of this pass is written, if any.
     pub end_of_pass_write_index: Option<u32>,
+    /// Optional vertex-end and fragment-begin samples; render passes only.
+    pub render_stage_write_indices: Option<wgt::RenderStageTimestampIndices>,
 }
 
 /// cbindgen:ignore

@@ -126,7 +126,8 @@ impl crate::Instance for Context {
             .options
             .subgroup_max_size
             .unwrap_or(wgt::MAXIMUM_SUBGROUP_MAX_SIZE);
-        let features = self.options.features.unwrap_or(wgt::Features::all());
+        let features = self.options.features.unwrap_or(wgt::Features::all())
+            - wgt::Features::TIMESTAMP_QUERY_RENDER_STAGES;
         let limits = self
             .options
             .limits

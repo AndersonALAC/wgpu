@@ -649,6 +649,221 @@ pub struct Surface {
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
+/// TrackPaint patch: drawable lifecycle evidence for the device journeys.
+///
+/// `texture` identifies the pool member (its `MTLTexture` address). `kind` is [`DRAWABLE_ACQUIRED`] (`t0` = `nextDrawable` request, `t1` = its return) or
+/// [`DRAWABLE_PRESENTED`] (`t0` = the present call, `t1` = `presentedTime`, 0 when Core Animation
+/// skipped the drawable). Times are `CACurrentMediaTime` seconds, the CADisplayLink timebase.
+/// With no observer installed nothing is registered and present costs nothing extra.
+pub type DrawableObserver =
+    fn(kind: u8, drawable_id: u64, texture: u64, t0: f64, t1: f64, committed: f64, kernel: [f64; 2], label: &str);
+pub const DRAWABLE_ACQUIRED: u8 = 0;
+pub const DRAWABLE_PRESENTED: u8 = 1;
+/// A committed command buffer finished: `drawable_id` is a commit counter, `texture` is 1 for
+/// the drawable's present command buffer and 0 otherwise, `t0`/`t1` are `GPUStartTime` and
+/// `GPUEndTime` (the same host timebase as `CACurrentMediaTime`), `committed` is the commit call
+/// `kernel` is `kernelStartTime`/`kernelEndTime` (driver scheduling) and `label` the command
+/// buffer label. Other kinds pass 0 and an empty label.
+pub const COMMAND_BUFFER_COMPLETED: u8 = 2;
+static COMMAND_BUFFER_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn observe_command_buffer(raw: &ProtocolObject<dyn MTLCommandBuffer>, present: bool) {
+    let observer = drawable_observer();
+    if observer.is_none() && !encoder_execution_status() {
+        return;
+    }
+    let serial = COMMAND_BUFFER_SERIAL.fetch_add(1, atomic::Ordering::Relaxed);
+    let committed = media_time_s();
+    let block = block2::RcBlock::new(
+        move |cmd: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the completed command buffer.
+            check_command_buffer(unsafe { cmd.as_ref() });
+            let Some(observer) = observer else { return };
+            let (start, end): (f64, f64) = unsafe {
+                (objc2::msg_send![cmd.as_ref(), GPUStartTime], objc2::msg_send![cmd.as_ref(), GPUEndTime])
+            };
+            let kernel: [f64; 2] = unsafe {
+                [objc2::msg_send![cmd.as_ref(), kernelStartTime], objc2::msg_send![cmd.as_ref(), kernelEndTime]]
+            };
+            let label = unsafe { cmd.as_ref() }.label().map(|label| label.to_string()).unwrap_or_default();
+            observer(COMMAND_BUFFER_COMPLETED, serial, u64::from(present), start, end, committed, kernel, &label);
+        },
+    );
+    unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+}
+static DRAWABLE_OBSERVER: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs (or with `None` removes) the process-wide drawable observer.
+pub fn set_drawable_observer(observer: Option<DrawableObserver>) {
+    DRAWABLE_OBSERVER.store(
+        observer.map_or(core::ptr::null_mut(), |observer| observer as *mut ()),
+        atomic::Ordering::Release,
+    );
+}
+
+pub(super) fn drawable_observer() -> Option<DrawableObserver> {
+    let raw = DRAWABLE_OBSERVER.load(atomic::Ordering::Acquire);
+    // SAFETY: only `set_drawable_observer` stores non-null values, each a `DrawableObserver`.
+    (!raw.is_null()).then(|| unsafe { core::mem::transmute::<*mut (), DrawableObserver>(raw) })
+}
+
+/// TrackPaint patch: a command buffer that finished with `MTLCommandBufferStatus::Error`.
+///
+/// Metal reports a GPU hang on the command buffers that were running
+/// (`kIOGPUCommandBufferCallbackErrorHang`) and then rejects every later command buffer of the
+/// process (`kIOGPUCommandBufferCallbackErrorSubmissionsIgnored`). Nothing draws after that,
+/// while CPU submits and present calls still return success (Neko pair 114845 r3b: 2 hangs, then
+/// about 31600 ignored command buffers and an 18 s frozen screen). The first recorded fault therefore
+/// makes the next [`crate::Queue::submit`] return [`crate::DeviceError::Lost`], so wgpu-core loses
+/// the device and its device-lost callback runs. Fence reads stay successful: Metal completes
+/// ignored command buffers at once, so pending completions still drain.
+#[derive(Clone, Debug)]
+pub struct CommandBufferFault {
+    /// `NSError.code` in `domain` (`MTLCommandBufferErrorDomain` for Metal execution errors).
+    pub code: i64,
+    pub domain: String,
+    /// `NSError.localizedDescription`, which names the IOGPU cause (for example
+    /// "Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)").
+    pub description: String,
+    /// The command buffer label (the wgpu encoder label).
+    pub label: String,
+    /// `label=state` for every encoder, in recorded order. Metal fills it only for command
+    /// buffers created with encoder execution status; see [`set_encoder_execution_status`].
+    pub encoders: String,
+}
+
+/// The first faults are kept; later ones are counted. A hang produces two or three faulted
+/// command buffers and then thousands of ignored ones.
+const COMMAND_BUFFER_FAULTS_KEPT: usize = 8;
+static COMMAND_BUFFER_FAULTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static COMMAND_BUFFER_FAULT_COUNT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static COMMAND_BUFFER_FAULTS: Mutex<Vec<CommandBufferFault>> = parking_lot::const_mutex(Vec::new());
+static ENCODER_EXECUTION_STATUS: atomic::AtomicBool = atomic::AtomicBool::new(false);
+
+/// True once any command buffer of this process finished with an error.
+pub fn command_buffer_faulted() -> bool {
+    COMMAND_BUFFER_FAULTED.load(atomic::Ordering::Acquire)
+}
+
+/// The first recorded faults and the total number of faulted command buffers.
+pub fn command_buffer_faults() -> (Vec<CommandBufferFault>, u64) {
+    (
+        COMMAND_BUFFER_FAULTS.lock().clone(),
+        COMMAND_BUFFER_FAULT_COUNT.load(atomic::Ordering::Acquire),
+    )
+}
+
+/// Diagnostic: create every user command buffer with
+/// `MTLCommandBufferErrorOptionEncoderExecutionStatus`, check every committed command buffer
+/// (not only the last one of each submit), so a fault names the hung command buffer and each of
+/// its encoders' state (completed, affected, pending, faulted). Apple notes the option may cost
+/// CPU, GPU or memory; production leaves it off.
+pub fn set_encoder_execution_status(enabled: bool) {
+    ENCODER_EXECUTION_STATUS.store(enabled, atomic::Ordering::Release);
+}
+
+pub(super) fn encoder_execution_status() -> bool {
+    ENCODER_EXECUTION_STATUS.load(atomic::Ordering::Acquire)
+}
+
+/// Records `cmd` when it finished with an error. Called from completion handlers; never blocks
+/// on anything but the short fault-list lock.
+pub(super) fn check_command_buffer(cmd: &ProtocolObject<dyn MTLCommandBuffer>) {
+    if cmd.status() != MTLCommandBufferStatus::Error {
+        return;
+    }
+    COMMAND_BUFFER_FAULTED.store(true, atomic::Ordering::Release);
+    let count = COMMAND_BUFFER_FAULT_COUNT.fetch_add(1, atomic::Ordering::AcqRel);
+    if count as usize >= COMMAND_BUFFER_FAULTS_KEPT {
+        return;
+    }
+    let label = cmd.label().map(|label| label.to_string()).unwrap_or_default();
+    let (code, domain, description, encoders) = match cmd.error() {
+        Some(error) => (
+            error.code() as i64,
+            error.domain().to_string(),
+            error.localizedDescription().to_string(),
+            encoder_states(&error),
+        ),
+        None => (0, String::new(), String::new(), String::new()),
+    };
+    log::error!("metal command buffer fault: code={code} domain={domain} label={label} {description} encoders=[{encoders}]");
+    COMMAND_BUFFER_FAULTS.lock().push(CommandBufferFault {
+        code,
+        domain,
+        description,
+        label,
+        encoders,
+    });
+}
+
+/// `label=state` for each `MTLCommandBufferEncoderInfo` in the error's user info.
+fn encoder_states(error: &objc2_foundation::NSError) -> String {
+    use objc2::{msg_send, runtime::AnyObject};
+    let mut states = String::new();
+    // SAFETY: `userInfo` is an NSDictionary; the encoder info key maps to an NSArray of
+    // objects conforming to `MTLCommandBufferEncoderInfo` (`label`, `errorState`).
+    unsafe {
+        let info: Option<Retained<AnyObject>> = msg_send![error, userInfo];
+        let Some(info) = info else { return states };
+        let key: &objc2_foundation::NSString = objc2_metal::MTLCommandBufferEncoderInfoErrorKey;
+        let encoders: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: key];
+        let Some(encoders) = encoders else { return states };
+        let count: usize = msg_send![&*encoders, count];
+        for index in 0..count {
+            let encoder: Option<Retained<AnyObject>> = msg_send![&*encoders, objectAtIndex: index];
+            let Some(encoder) = encoder else { continue };
+            let label: Option<Retained<objc2_foundation::NSString>> = msg_send![&*encoder, label];
+            let state: isize = msg_send![&*encoder, errorState];
+            let state = match state {
+                1 => "completed",
+                2 => "affected",
+                3 => "pending",
+                4 => "faulted",
+                _ => "unknown",
+            };
+            if !states.is_empty() {
+                states.push_str(", ");
+            }
+            states.push_str(&label.map(|label| label.to_string()).unwrap_or_default());
+            states.push('=');
+            states.push_str(state);
+        }
+    }
+    states
+}
+
+/// TrackPaint: called from each submission's fence completion handler, after the fence value
+/// is published, so a poll owner can observe the completion at once instead of on its timer.
+/// Must not block. With no wake installed nothing extra runs.
+pub type SubmissionCompletedWake = fn();
+static SUBMISSION_COMPLETED_WAKE: atomic::AtomicPtr<()> =
+    atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs (or with `None` removes) the process-wide submission completion wake.
+pub fn set_submission_completed_wake(wake: Option<SubmissionCompletedWake>) {
+    SUBMISSION_COMPLETED_WAKE.store(
+        wake.map_or(core::ptr::null_mut(), |wake| wake as *mut ()),
+        atomic::Ordering::Release,
+    );
+}
+
+fn submission_completed_wake() -> Option<SubmissionCompletedWake> {
+    let raw = SUBMISSION_COMPLETED_WAKE.load(atomic::Ordering::Acquire);
+    // SAFETY: only `set_submission_completed_wake` stores non-null values, each a wake fn.
+    (!raw.is_null()).then(|| unsafe { core::mem::transmute::<*mut (), SubmissionCompletedWake>(raw) })
+}
+
+unsafe extern "C" {
+    fn CACurrentMediaTime() -> f64;
+}
+
+pub(super) fn media_time_s() -> f64 {
+    // SAFETY: QuartzCore is linked by this backend; the call has no preconditions.
+    unsafe { CACurrentMediaTime() }
+}
+
 #[derive(Debug)]
 pub struct SurfaceTexture {
     texture: Texture,
@@ -684,6 +899,11 @@ impl crate::Queue for Queue {
         _surface_textures: &[&SurfaceTexture],
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
+        if command_buffer_faulted() {
+            // TrackPaint patch: Metal ignores every command buffer after a fault; see
+            // `CommandBufferFault`. Report the loss instead of committing work that never runs.
+            return Err(crate::DeviceError::Lost);
+        }
         autoreleasepool(|_| {
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
@@ -730,15 +950,23 @@ impl crate::Queue for Queue {
                             .fetch_add(1, atomic::Ordering::AcqRel);
                         wait_cb.encodeSignalEvent_value(relay.event.as_ref(), release);
                     }
+                    observe_command_buffer(&wait_cb, false);
                     wait_cb.commit();
                 }
             }
 
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
-                let block = block2::RcBlock::new(move |_cmd_buf| {
+                let block = block2::RcBlock::new(move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // TrackPaint patch: the last command buffer of every submit reports a fault
+                    // of its submit (later command buffers fail once any one hangs).
+                    // SAFETY: Metal passes the completed command buffer.
+                    check_command_buffer(unsafe { cmd_buf.as_ref() });
                     *fence_sync.0.lock() = signal_value;
                     fence_sync.1.notify_all();
+                    if let Some(wake) = submission_completed_wake() {
+                        wake();
+                    }
                 });
 
                 let raw = match command_buffers.last() {
@@ -782,6 +1010,7 @@ impl crate::Queue for Queue {
             };
 
             for cmd_buffer in command_buffers {
+                observe_command_buffer(&cmd_buffer.raw, false);
                 cmd_buffer.raw.commit();
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
@@ -809,6 +1038,22 @@ impl crate::Queue for Queue {
             // because we immediately commit this buffer.
             let command_buffer = self.shared.raw.commandBuffer().unwrap();
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
+
+            if let Some(observer) = drawable_observer() {
+                let drawable_id: usize = unsafe { objc2::msg_send![&*texture.drawable, drawableID] };
+                let drawable_id = drawable_id as u64;
+                let texture_id = Retained::as_ptr(&texture.texture.raw) as *const () as u64;
+                let present_call = media_time_s();
+                let block = block2::RcBlock::new(
+                    move |drawable: core::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                        let presented: f64 =
+                            unsafe { objc2::msg_send![drawable.as_ref(), presentedTime] };
+                        observer(DRAWABLE_PRESENTED, drawable_id, texture_id, present_call, presented, 0.0, [0.0; 2], "");
+                    },
+                );
+                unsafe { texture.drawable.addPresentedHandler(block2::RcBlock::as_ptr(&block)) };
+            }
+            observe_command_buffer(&command_buffer, true);
 
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
             if !texture.present_with_transaction {

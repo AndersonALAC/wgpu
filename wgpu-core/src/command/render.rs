@@ -1678,12 +1678,17 @@ impl RenderPassInfo {
                 pending_query_resets.use_query_set(query_set, index);
             }
 
+            if let Some(stages) = tw.render_stage_write_indices {
+                pending_query_resets.use_query_set(query_set, stages.end_of_vertex);
+                pending_query_resets.use_query_set(query_set, stages.beginning_of_fragment);
+            }
             record_pass_timestamp_writes(tw, query_set_writes);
 
             Some(hal::PassTimestampWrites {
                 query_set: query_set.try_raw(snatch_guard)?,
                 beginning_of_pass_write_index: tw.beginning_of_pass_write_index,
                 end_of_pass_write_index: tw.end_of_pass_write_index,
+                render_stage_write_indices: tw.render_stage_write_indices,
             })
         } else {
             None
@@ -2051,7 +2056,7 @@ impl CommandEncoder {
                 .timestamp_writes
                 .map(|tw| {
                     CommandEncoder::validate_pass_timestamp_writes::<RenderPassErrorInner>(
-                        device, &tw,
+                        device, &tw, true,
                     )
                 })
                 .transpose()?;
@@ -2197,6 +2202,7 @@ impl Global {
                     query_set: query_sets.get(tw.query_set),
                     beginning_of_pass_write_index: tw.beginning_of_pass_write_index,
                     end_of_pass_write_index: tw.end_of_pass_write_index,
+                render_stage_write_indices: tw.render_stage_write_indices,
                 }),
             occlusion_query_set: desc
                 .occlusion_query_set
@@ -2302,17 +2308,42 @@ pub(super) fn encode_render_pass(
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    // Metal records no barriers and no query resets (`transition_*` and `reset_queries` are
+    // empty in wgpu-hal's Metal backend), so, as for compute passes, a render pass with no
+    // discarded surface to initialize and no indirect draw to validate is recorded inline in
+    // the open command buffer instead of in its own buffer behind an empty Pre Pass buffer.
+    // Each Metal command buffer costs creation, commit and GPU scheduling: Neko traced
+    // b2-stroke-r1024 (b576a98~3) had about 90 command buffers per filtered result, 53 of
+    // them under 0.1 ms. Tracker state is merged exactly as below.
+    let timestamped_pass = timestamp_writes.is_some();
+    let inline_pass = device.backend() == wgt::Backend::Metal
+        && parent_state.texture_memory_actions.has_no_discards()
+        && !base.commands.iter().any(|command| {
+            matches!(
+                command,
+                ArcRenderCommand::DrawIndirect { .. }
+                    | ArcRenderCommand::MultiDrawIndirectCount { .. }
+                    | ArcRenderCommand::ExecuteBundle(..)
+            )
+        });
+    let raw_encoder = if inline_pass {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        // We automatically keep extending command buffers over time, and because
+        // we want to insert a command buffer _before_ what we're about to record,
+        // we need to make sure to close the previous one.
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
         let mut pending_query_resets = QueryResetMap::new();
@@ -2713,12 +2744,30 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        if !inline_pass {
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
         (trackers, pending_discard_init_fixups, pending_query_resets)
     };
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
+
+    if inline_pass {
+        // No discarded surface exists in this encoder, so the pass registered no fixup.
+        debug_assert!(pending_discard_init_fixups.is_empty());
+        let raw = encoder.open_if_closed().map_pass_err(pass_scope)?;
+        pending_query_resets
+            .reset_queries(raw, parent_state.snatch_guard)
+            .map_pass_err(pass_scope)?;
+        // Metal records no barrier; this only folds the pass's usage into the encoder tracker.
+        CommandEncoder::insert_barriers_from_scope(raw, tracker, &scope, parent_state.snatch_guard);
+        if timestamped_pass {
+            // The next query resolve closes this buffer first (`open_timestamp_writes`).
+            encoder.open_timestamp_writes = true;
+        }
+        return Ok(());
+    }
 
     {
         let transit = encoder

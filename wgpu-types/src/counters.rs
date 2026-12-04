@@ -13,6 +13,11 @@ pub struct InternalCounter {
 }
 
 impl InternalCounter {
+    /// Whether this build records counter values rather than compiling them out.
+    pub const fn is_enabled() -> bool {
+        cfg!(feature = "counters")
+    }
+
     /// Creates a counter with value 0.
     #[inline]
     #[must_use]
@@ -106,6 +111,15 @@ impl fmt::Debug for InternalCounter {
 #[allow(missing_docs)]
 #[derive(Clone, Debug, Default)]
 pub struct HalCounters {
+    // TrackPaint: cumulative successful native creations, separate from live object counts.
+    // Metal supplies these; other backends explicitly report unsupported rather than zero work.
+    pub creation_tracking_supported: bool,
+    pub render_pipeline_creations: InternalCounter,
+    pub compute_pipeline_creations: InternalCounter,
+    pub bind_group_layout_creations: InternalCounter,
+    pub pipeline_layout_creations: InternalCounter,
+    pub buffer_creations: InternalCounter,
+    pub texture_creations: InternalCounter,
     // API objects
     pub buffers: InternalCounter,
     pub textures: InternalCounter,

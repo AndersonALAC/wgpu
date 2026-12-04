@@ -485,6 +485,7 @@ impl CommandEncoder {
                         Self::validate_pass_timestamp_writes::<ComputePassErrorInner>(
                             &self.device,
                             tw,
+                            false,
                         )
                     })
                     .transpose()
@@ -576,6 +577,7 @@ impl Global {
                     query_set: hub.query_sets.get(tw.query_set),
                     beginning_of_pass_write_index: tw.beginning_of_pass_write_index,
                     end_of_pass_write_index: tw.end_of_pass_write_index,
+                render_stage_write_indices: tw.render_stage_write_indices,
                 }),
         };
 
@@ -663,17 +665,33 @@ pub(super) fn encode_compute_pass(
 
     let device = parent_state.device;
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    // TrackPaint patch: Metal's HAL barriers are no-ops (resources use Metal's tracked hazard
+    // mode), so the "Pre Pass" command buffer upstream inserts before every compute pass only
+    // ever carries discard fixups. A compute pass cannot create discards, so when this encoder
+    // has none so far the pass is recorded inline in the open command buffer. That removes two
+    // Metal command buffers (creation, commit, and scheduling) per pass; tracker state and
+    // resource lifetimes are still merged exactly as upstream does below.
+    let timestamped_pass = timestamp_writes.is_some();
+    let inline_pass = device.backend() == wgt::Backend::Metal
+        && parent_state.texture_memory_actions.has_no_discards();
+    let raw_encoder = if inline_pass {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        // We automatically keep extending command buffers over time, and because
+        // we want to insert a command buffer _before_ what we're about to record,
+        // we need to make sure to close the previous one.
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let mut debug_scope_depth = 0;
 
@@ -708,10 +726,7 @@ pub(super) fn encode_compute_pass(
 
         immediate_slots_set: Default::default(),
 
-        intermediate_trackers: Tracker::new(
-            device.ordered_buffer_usages,
-            device.ordered_texture_usages,
-        ),
+        intermediate_trackers: device.take_intermediate_tracker(),
     };
 
     let indices = &device.tracker_indices;
@@ -771,6 +786,7 @@ pub(super) fn encode_compute_pass(
                 query_set: raw_query_set,
                 beginning_of_pass_write_index: tw.beginning_of_pass_write_index,
                 end_of_pass_write_index: tw.end_of_pass_write_index,
+                render_stage_write_indices: tw.render_stage_write_indices,
             })
         } else {
             None
@@ -924,6 +940,31 @@ pub(super) fn encode_compute_pass(
         ..
     } = state;
 
+    if inline_pass {
+        debug_assert!(pending_discard_init_fixups.is_empty());
+        let raw = parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?;
+        // Metal records no barrier; this only folds the pass's usage into the encoder tracker.
+        CommandEncoder::insert_barriers_from_tracker(
+            raw,
+            parent_state.tracker,
+            &intermediate_trackers,
+            parent_state.snatch_guard,
+        );
+        device.return_intermediate_tracker(intermediate_trackers);
+        if timestamped_pass {
+            // Resolve reused counter slots only after the native command buffer holding
+            // their new writes: the next query resolve closes this buffer first
+            // (`open_timestamp_writes`). Later timed passes keep recording into it, so a
+            // recording that resolves once at its end has one command buffer for all its
+            // passes instead of one per timed pass.
+            parent_state.raw_encoder.open_timestamp_writes = true;
+        }
+        return Ok(());
+    }
+
     // Stop the current command encoder.
     parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
 
@@ -950,6 +991,7 @@ pub(super) fn encode_compute_pass(
         &intermediate_trackers,
         parent_state.snatch_guard,
     );
+    device.return_intermediate_tracker(intermediate_trackers);
     // Close the command encoder, and swap it with the previous.
     parent_state
         .raw_encoder

@@ -488,8 +488,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .queue_shared
             .command_buffer_created_not_submitted
             .fetch_add(1, atomic::Ordering::AcqRel);
+        let current = previous + 1;
         if previous >= adapter::MAX_COMMAND_BUFFERS {
-            let current = previous + 1;
             log::warn!(
                 "metal: refusing to create new command buffer; {current} outstanding command \
                  buffers exceeds the limit of {}. Treating this as device lost. \
@@ -501,7 +501,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         let raw = autoreleasepool(move |_| {
-            let cmd_buf_ref = if retain_references {
+            let cmd_buf_ref = if super::encoder_execution_status() {
+                // TrackPaint patch (diagnostic): a fault names each encoder's state.
+                let descriptor = objc2_metal::MTLCommandBufferDescriptor::new();
+                descriptor.setRetainedReferences(retain_references);
+                descriptor.setErrorOptions(
+                    objc2_metal::MTLCommandBufferErrorOption::EncoderExecutionStatus,
+                );
+                queue.commandBufferWithDescriptor(&descriptor)
+            } else if retain_references {
                 queue.commandBuffer()
             } else {
                 queue.commandBufferWithUnretainedReferences()
@@ -1022,6 +1030,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         .unwrap(),
                 ));
 
+                if let Some(stages) = timestamp_writes.render_stage_write_indices {
+                    unsafe {
+                        sba_descriptor.setEndOfVertexSampleIndex(stages.end_of_vertex as _);
+                        sba_descriptor.setStartOfFragmentSampleIndex(stages.beginning_of_fragment as _);
+                    }
+                }
                 unsafe {
                     sba_descriptor.setStartOfVertexSampleIndex(
                         timestamp_writes

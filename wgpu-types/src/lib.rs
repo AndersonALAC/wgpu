@@ -405,6 +405,17 @@ impl<L> CommandBufferDescriptor<L> {
     }
 }
 
+/// Extra stage boundaries within a render pass. Outer vertex-begin and fragment-end
+/// remain the ordinary pass indices. Requires TIMESTAMP_QUERY_RENDER_STAGES.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RenderStageTimestampIndices {
+    /// Timestamp immediately after vertex work.
+    pub end_of_vertex: u32,
+    /// Timestamp immediately before fragment work.
+    pub beginning_of_fragment: u32,
+}
+
 /// Describes how to create a `QuerySet`.
 ///
 /// Corresponds to [WebGPU `GPUQuerySetDescriptor`](

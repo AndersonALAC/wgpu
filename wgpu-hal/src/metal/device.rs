@@ -4,10 +4,10 @@ use core::{mem::align_of, ptr::NonNull};
 use bytemuck::TransparentWrapper;
 use objc2::{
     available,
-    rc::{autoreleasepool, Retained},
+    rc::{Retained, autoreleasepool},
     runtime::ProtocolObject,
 };
-use objc2_foundation::{ns_string, NSError, NSRange, NSString, NSUInteger};
+use objc2_foundation::{NSError, NSRange, NSString, NSUInteger, ns_string};
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureInstanceOptions, MTLBuffer,
     MTLCaptureManager, MTLCaptureScope, MTLCompileOptions, MTLComputePipelineDescriptor,
@@ -24,8 +24,8 @@ use objc2_metal::{
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 
-use super::{adapter::MAX_BUFFERS, conv, PassthroughShader, ShaderModuleSource};
-use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
+use super::{PassthroughShader, ShaderModuleSource, adapter::MAX_BUFFERS, conv};
+use crate::{DropCallback, DropGuard, TlasInstance, auxil::map_naga_stage};
 
 type DeviceResult<T> = Result<T, crate::DeviceError>;
 
@@ -158,6 +158,24 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> nt::VertexF
     }
 }
 
+/// TrackPaint journey diagnostic (`TRACKPAINT_METAL_SHADER_CACHE_SALT`): a per-process
+/// comment makes the system Metal shader cache miss, so one process measures a cold compile
+/// without deleting the user-wide cache other processes share. Unset in production.
+fn salted_metal_source(source: &str) -> std::borrow::Cow<'_, str> {
+    static SALT: std::sync::OnceLock<Option<std::string::String>> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(|| {
+        // `process` asks for a value unique to this process.
+        std::env::var("TRACKPAINT_METAL_SHADER_CACHE_SALT").ok().map(|salt| match salt.as_str() {
+            "process" => std::format!("{}-{:?}", std::process::id(), std::time::SystemTime::now()),
+            _ => salt,
+        })
+    });
+    match salt {
+        Some(salt) => std::format!("// trackpaint-cache-salt {salt}\n{source}").into(),
+        None => source.into(),
+    }
+}
+
 impl super::Device {
     fn load_shader(
         &self,
@@ -281,7 +299,7 @@ impl super::Device {
                     .shared
                     .device
                     .newLibraryWithSource_options_error(
-                        &NSString::from_str(&source),
+                        &NSString::from_str(&salted_metal_source(&source)),
                         Some(&options),
                     )
                     .map_err(|err| {
@@ -487,6 +505,7 @@ impl crate::Device for super::Device {
                 raw.setLabel(Some(&NSString::from_str(label)));
             }
             self.counters.buffers.add(1);
+            self.counters.buffer_creations.add(1);
             Ok(super::Buffer {
                 raw,
                 size: desc.size,
@@ -592,6 +611,7 @@ impl crate::Device for super::Device {
             }
 
             self.counters.textures.add(1);
+            self.counters.texture_creations.add(1);
 
             Ok(super::Texture {
                 raw,
@@ -784,6 +804,7 @@ impl crate::Device for super::Device {
         desc: &crate::BindGroupLayoutDescriptor,
     ) -> DeviceResult<super::BindGroupLayout> {
         self.counters.bind_group_layouts.add(1);
+        self.counters.bind_group_layout_creations.add(1);
 
         Ok(super::BindGroupLayout {
             entries: Arc::from(desc.entries),
@@ -967,6 +988,7 @@ impl crate::Device for super::Device {
         });
 
         self.counters.pipeline_layouts.add(1);
+        self.counters.pipeline_layout_creations.add(1);
 
         Ok(super::PipelineLayout {
             bind_group_infos,
@@ -1766,6 +1788,7 @@ impl crate::Device for super::Device {
             })?;
 
             self.counters.render_pipelines.add(1);
+            self.counters.render_pipeline_creations.add(1);
 
             Ok(super::RenderPipeline {
                 raw,
@@ -1873,6 +1896,7 @@ impl crate::Device for super::Device {
                 })?;
 
             self.counters.compute_pipelines.add(1);
+            self.counters.compute_pipeline_creations.add(1);
 
             Ok(super::ComputePipeline { raw, cs_info })
         })
@@ -2159,7 +2183,9 @@ impl crate::Device for super::Device {
     }
 
     fn get_internal_counters(&self) -> wgt::HalCounters {
-        self.counters.as_ref().clone()
+        let mut counters = self.counters.as_ref().clone();
+        counters.creation_tracking_supported = wgt::InternalCounter::is_enabled();
+        counters
     }
 
     fn check_if_oom(&self) -> Result<(), crate::DeviceError> {

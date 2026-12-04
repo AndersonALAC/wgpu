@@ -2573,6 +2573,7 @@ impl dispatch::CommandEncoderInterface for CoreCommandEncoder {
                     query_set: tw.query_set.inner.as_core().id,
                     beginning_of_pass_write_index: tw.beginning_of_pass_write_index,
                     end_of_pass_write_index: tw.end_of_pass_write_index,
+                    render_stage_write_indices: None,
                 });
 
         let (pass, err) = self.context.0.command_encoder_begin_compute_pass(
@@ -2635,6 +2636,7 @@ impl dispatch::CommandEncoderInterface for CoreCommandEncoder {
                     query_set: tw.query_set.inner.as_core().id,
                     beginning_of_pass_write_index: tw.beginning_of_pass_write_index,
                     end_of_pass_write_index: tw.end_of_pass_write_index,
+                    render_stage_write_indices: tw.render_stage_write_indices,
                 });
 
         let (pass, err) = self.context.0.command_encoder_begin_render_pass(
