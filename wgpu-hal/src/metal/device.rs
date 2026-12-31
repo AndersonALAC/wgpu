@@ -9,7 +9,7 @@ use objc2::{
 };
 use objc2_foundation::{NSError, NSRange, NSString, NSUInteger, ns_string};
 use objc2_metal::{
-    MTLAccelerationStructure, MTLAccelerationStructureInstanceOptions, MTLBuffer,
+    MTLAccelerationStructure, MTLAccelerationStructureInstanceOptions, MTLBinaryArchive, MTLBuffer,
     MTLCaptureManager, MTLCaptureScope, MTLCompileOptions, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLCounterSampleBufferDescriptor, MTLCounterSet, MTLDepthClipMode,
     MTLDepthStencilDescriptor, MTLDevice, MTLFunction,
@@ -165,7 +165,7 @@ fn salted_metal_source(source: &str) -> std::borrow::Cow<'_, str> {
     static SALT: std::sync::OnceLock<Option<std::string::String>> = std::sync::OnceLock::new();
     let salt = SALT.get_or_init(|| {
         // `process` asks for a value unique to this process.
-        std::env::var("TRACKPAINT_METAL_SHADER_CACHE_SALT").ok().map(|salt| match salt.as_str() {
+        std::env::var("TRACKPAINT_METAL_SHADER_CACHE_SALT").ok().filter(|s| !s.is_empty()).map(|salt| match salt.as_str() {
             "process" => std::format!("{}-{:?}", std::process::id(), std::time::SystemTime::now()),
             _ => salt,
         })
@@ -184,9 +184,17 @@ impl super::Device {
         layout: &super::PipelineLayout,
         primitive_class: MTLPrimitiveTopologyClass,
         naga_stage: naga::ShaderStage,
+        timing: &mut super::archive::StageOne,
     ) -> Result<CompiledShader, crate::PipelineError> {
         match stage.module.source {
             ShaderModuleSource::Naga(ref naga_shader) => {
+                let start = std::time::Instant::now();
+                let native = self.shared.private_caps.msl_version;
+                let version = if std::env::var("TRACKPAINT_METAL_NATIVE_MSL").as_deref() == Ok("1") {
+                    native
+                } else {
+                    native.min(MTLLanguageVersion::Version3_0)
+                };
                 let stage_bit = map_naga_stage(naga_stage);
                 let (module, module_info) = naga::back::pipeline_constants::process_overrides(
                     &naga_shader.module,
@@ -207,7 +215,7 @@ impl super::Device {
                 };
 
                 let options = naga::back::msl::Options {
-                    lang_version: match self.shared.private_caps.msl_version {
+                    lang_version: match version {
                         #[allow(deprecated)]
                         MTLLanguageVersion::Version1_0 => (1, 0),
                         MTLLanguageVersion::Version1_1 => (1, 1),
@@ -280,32 +288,51 @@ impl super::Device {
                 )
                 .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
 
-                log::debug!(
-                    "Naga generated shader for entry point '{}' and stage {:?}\n{}",
-                    stage.entry_point,
-                    naga_stage,
-                    &source
-                );
+                timing.naga += start.elapsed();
+                let bytes = super::air_pack::library(source.as_bytes());
+                let start = std::time::Instant::now();
+                let precompiled = bytes.and_then(|data| {
+                    super::library_from_metallib::new_library_from_metallib_bytes(
+                        &self.shared.device, data,
+                    ).map_err(|err| {
+                        log::warn!("Precompiled Metal AIR load failed, falling back to source: {err:?}");
+                    }).ok()
+                });
+                let hit = precompiled.is_some();
+                timing.air_hit = Some(timing.air_hit.unwrap_or(true) && hit);
+                let library = if let Some(library) = precompiled {
+                    self.counters.air_hits.add(1);
+                    library
+                } else {
+                    self.counters.air_misses.add(1);
+                    log::debug!(
+                        "Naga generated shader for entry point '{}' and stage {:?}\n{}",
+                        stage.entry_point,
+                        naga_stage,
+                        &source
+                    );
 
-                let options = MTLCompileOptions::new();
-                options.setLanguageVersion(self.shared.private_caps.msl_version);
+                    let options = MTLCompileOptions::new();
+                    options.setLanguageVersion(version);
 
-                // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
-                if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
-                    options.setPreserveInvariance(true);
-                }
+                    // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
+                    if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
+                        options.setPreserveInvariance(true);
+                    }
 
-                let library = self
-                    .shared
-                    .device
-                    .newLibraryWithSource_options_error(
-                        &NSString::from_str(&salted_metal_source(&source)),
-                        Some(&options),
-                    )
-                    .map_err(|err| {
-                        log::debug!("Naga generated shader:\n{source}");
-                        crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
-                    })?;
+                    self
+                        .shared
+                        .device
+                        .newLibraryWithSource_options_error(
+                            &NSString::from_str(&salted_metal_source(&source)),
+                            Some(&options),
+                        )
+                        .map_err(|err| {
+                            log::debug!("Naga generated shader:\n{source}");
+                            crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
+                        })?
+                };
+                timing.library += start.elapsed();
 
                 let ep_index = module
                     .entry_points
@@ -1412,6 +1439,7 @@ impl crate::Device for super::Device {
             let (primitive_class, raw_primitive_type) =
                 conv::map_primitive_topology(desc.primitive.topology);
 
+            let mut stage1 = super::archive::StageOne::default();
             let vs_info;
             let ts_info;
             let ms_info;
@@ -1479,6 +1507,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Vertex,
+                            &mut stage1,
                         )?;
 
                         descriptor.setVertexFunction(Some(&vs.function));
@@ -1576,6 +1605,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Task,
+                            &mut stage1,
                         )?;
                         unsafe { descriptor.setObjectFunction(Some(&ts.function)) };
                         if supports_mutability {
@@ -1605,6 +1635,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Mesh,
+                            &mut stage1,
                         )?;
                         unsafe { descriptor.setMeshFunction(Some(&ms.function)) };
                         if supports_mutability {
@@ -1646,6 +1677,7 @@ impl crate::Device for super::Device {
                         desc.layout,
                         primitive_class,
                         naga::ShaderStage::Fragment,
+                        &mut stage1,
                     )?;
 
                     unsafe { descriptor.setFragmentFunction(Some(&fs.function)) };
@@ -1767,10 +1799,12 @@ impl crate::Device for super::Device {
 
             // Create the pipeline from descriptor
             let raw = match descriptor {
-                MetalGenericRenderPipelineDescriptor::Standard(d) => self
-                    .shared
-                    .device
-                    .newRenderPipelineStateWithDescriptor_error(&d),
+                MetalGenericRenderPipelineDescriptor::Standard(d) => self.archived(
+                    desc.cache, "render", desc.label, "", stage1,
+                    |a| d.setBinaryArchives(a),
+                    |a| a.addRenderPipelineFunctionsWithDescriptor_error(&d),
+                    |options| self.shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None),
+                ),
                 MetalGenericRenderPipelineDescriptor::Mesh(d) => self
                     .shared
                     .device
@@ -1829,6 +1863,7 @@ impl crate::Device for super::Device {
         autoreleasepool(|_| {
             let descriptor = MTLComputePipelineDescriptor::new();
 
+            let mut stage1 = super::archive::StageOne::default();
             let module = desc.stage.module;
             let cs = if let ShaderModuleSource::Passthrough(passthrough_desc) = &module.source {
                 let size = passthrough_desc.num_workgroups[desc.stage.entry_point];
@@ -1854,8 +1889,10 @@ impl crate::Device for super::Device {
                     desc.layout,
                     MTLPrimitiveTopologyClass::Unspecified,
                     naga::ShaderStage::Compute,
+                    &mut stage1,
                 )?
             };
+
 
             descriptor.setComputeFunction(Some(&cs.function));
 
@@ -1878,14 +1915,14 @@ impl crate::Device for super::Device {
                 descriptor.setLabel(Some(&NSString::from_str(name)));
             }
 
-            let raw = self
-                .shared
-                .device
-                .newComputePipelineStateWithDescriptor_options_reflection_error(
-                    &descriptor,
-                    MTLPipelineOption::empty(),
-                    None,
-                );
+            let raw = self.archived(
+                desc.cache, "compute", desc.label, desc.stage.entry_point, stage1,
+                |a| descriptor.setBinaryArchives(a),
+                |a| a.addComputePipelineFunctionsWithDescriptor_error(&descriptor),
+                |options| self.shared.device.newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &descriptor, options, None,
+                ),
+            );
 
             let raw: Retained<ProtocolObject<dyn MTLComputePipelineState>> =
                 raw.map_err(|e: Retained<NSError>| {
@@ -1931,9 +1968,15 @@ impl crate::Device for super::Device {
 
     unsafe fn create_pipeline_cache(
         &self,
-        _desc: &crate::PipelineCacheDescriptor<'_>,
+        desc: &crate::PipelineCacheDescriptor<'_>,
     ) -> Result<super::PipelineCache, crate::PipelineCacheError> {
-        Ok(super::PipelineCache)
+        Ok(super::PipelineCache::new(self, desc.data))
+    }
+    fn pipeline_cache_validation_key(&self) -> Option<[u8; 16]> {
+        self.shared.private_caps.supports_binary_archives.then(|| super::archive::validation_key(&self.shared.device))
+    }
+    unsafe fn pipeline_cache_get_data(&self, cache: &super::PipelineCache) -> Option<Vec<u8>> {
+        cache.data()
     }
     unsafe fn destroy_pipeline_cache(&self, _: super::PipelineCache) {}
 

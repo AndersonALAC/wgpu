@@ -122,6 +122,8 @@ impl ContextWgpuCore {
         }?;
         let error_sink = Arc::new(Mutex::new(ErrorSinkRaw::new()));
         let device = CoreDevice {
+            #[cfg(feature = "std")]
+            pipeline_cache: Default::default(),
             context: self.clone(),
             id: device_id,
             error_sink: error_sink.clone(),
@@ -464,6 +466,8 @@ pub struct CoreAdapter {
 
 #[derive(Debug)]
 pub struct CoreDevice {
+    #[cfg(feature = "std")]
+    pub(crate) pipeline_cache: std::sync::OnceLock<crate::PipelineCache>,
     pub(crate) context: ContextWgpuCore,
     id: wgc::id::DeviceId,
     error_sink: ErrorSink,
@@ -948,6 +952,8 @@ impl dispatch::AdapterInterface for CoreAdapter {
         };
         let error_sink = Arc::new(Mutex::new(ErrorSinkRaw::new()));
         let device = CoreDevice {
+            #[cfg(feature = "std")]
+            pipeline_cache: Default::default(),
             context: self.context.clone(),
             id: device_id,
             error_sink: error_sink.clone(),

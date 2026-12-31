@@ -63,6 +63,7 @@ use crate::*;
 ///
 /// This resource currently only works on the following backends:
 ///  - Vulkan
+///  - Metal with binary archive support
 ///
 /// This type is unique to the Rust API of `wgpu`.
 ///

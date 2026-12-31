@@ -162,6 +162,9 @@ impl core::ops::Deref for DownloadBuffer {
 /// [`PipelineCache`]: super::PipelineCache
 pub fn pipeline_cache_key(adapter_info: &wgt::AdapterInfo) -> Option<String> {
     match adapter_info.backend {
+        wgt::Backend::Metal => Some(format!(
+            "wgpu_pipeline_cache_metal_{}_{}", adapter_info.vendor, adapter_info.device
+        )),
         wgt::Backend::Vulkan => Some(format!(
             // The vendor/device should uniquely define a driver
             // We/the driver will also later validate that the vendor/device and driver

@@ -23,6 +23,8 @@ end of the VS buffer table.
 mod adapter;
 mod command;
 mod conv;
+mod air_pack;
+mod archive;
 mod device;
 mod library_from_metallib;
 mod surface;
@@ -336,6 +338,7 @@ struct CapabilitiesQuery {
 
 #[derive(Debug)]
 struct PrivateCapabilities {
+    supports_binary_archives: bool,
     msl_version: MTLLanguageVersion,
     low_power: bool,
     headless: bool,
@@ -980,7 +983,9 @@ impl crate::Queue for Queue {
                             .ok_or(crate::DeviceError::Lost)?
                     }
                 };
-                raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
+                if command_buffers.is_empty() {
+                    raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
+                }
                 unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
 
                 signal_fence.maintain();
@@ -1626,8 +1631,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
 unsafe impl Send for CommandBuffer {}
 unsafe impl Sync for CommandBuffer {}
 
-#[derive(Debug)]
-pub struct PipelineCache;
+pub use archive::PipelineCache;
 
 impl crate::DynPipelineCache for PipelineCache {}
 

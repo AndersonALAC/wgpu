@@ -226,6 +226,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSError",
+    "NSURL",
     "NSProcessInfo",
     "NSRange",
     "NSString",
@@ -236,6 +237,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLAllocation",
     "MTLBlitCommandEncoder",
     "MTLBlitPass",
+    "MTLBinaryArchive",
     "MTLBuffer",
     "MTLCaptureManager",
     "MTLCaptureScope",

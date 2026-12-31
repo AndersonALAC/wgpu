@@ -502,6 +502,8 @@ impl crate::Adapter for super::Adapter {
         wgt::TextureUses::INCLUSIVE
             | wgt::TextureUses::COLOR_TARGET
             | wgt::TextureUses::DEPTH_STENCIL_WRITE
+            // Re-present checks after submission need no PRESENT -> PRESENT barrier.
+            | wgt::TextureUses::PRESENT
     }
 }
 
@@ -1030,7 +1032,8 @@ impl super::CapabilitiesQuery {
                 ],
             ),
             // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf#page=4
-            supports_binary_archives: family_check
+            supports_binary_archives: available!(macos = 11.0, ios = 14.0, tvos = 16.0, visionos = 1.0)
+                && family_check
                 && (metal3
                     || device.supportsFamily(MTLGPUFamily::Apple3)
                     || device.supportsFamily(MTLGPUFamily::Mac2)),
@@ -1200,6 +1203,7 @@ impl super::CapabilitiesQuery {
         features.set(F::TIMESTAMP_QUERY_RENDER_STAGES,
             self.timestamp_query_support.contains(TimestampQuerySupport::STAGE_BOUNDARIES));
         features.set(F::FLOAT32_FILTERABLE, self.supports_float_filtering);
+        features.set(F::PIPELINE_CACHE, self.supports_binary_archives);
         features.set(F::FLOAT32_BLENDABLE, true);
         features.set(F::INDIRECT_FIRST_INSTANCE, self.indirect_draw_dispatch);
         features.set(
@@ -1558,6 +1562,7 @@ impl super::CapabilitiesQuery {
 
     pub fn private_capabilities(&self) -> super::PrivateCapabilities {
         super::PrivateCapabilities {
+            supports_binary_archives: self.supports_binary_archives,
             msl_version: self.msl_version,
             low_power: self.low_power,
             headless: self.headless,

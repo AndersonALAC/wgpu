@@ -35,6 +35,20 @@ pub type DeviceDescriptor<'a> = wgt::DeviceDescriptor<Label<'a>>;
 static_assertions::assert_impl_all!(DeviceDescriptor<'_>: Send, Sync);
 
 impl Device {
+    /// Retain a cache for pipeline builders sharing this native device.
+    #[cfg(all(wgpu_core, feature = "std"))]
+    pub fn set_pipeline_cache(&self, cache: PipelineCache) {
+        if let Some(device) = self.inner.as_core_opt() {
+            let _ = device.pipeline_cache.set(cache);
+        }
+    }
+
+    /// The cache installed at device initialization, shared across device clones.
+    #[cfg(all(wgpu_core, feature = "std"))]
+    pub fn pipeline_cache(&self) -> Option<&PipelineCache> {
+        self.inner.as_core_opt()?.pipeline_cache.get()
+    }
+
     #[cfg(custom)]
     /// Returns custom implementation of Device (if custom backend and is internally T)
     pub fn as_custom<T: custom::DeviceInterface>(&self) -> Option<&T> {

@@ -81,6 +81,7 @@ metal = [
     "dep:objc2-core-foundation",
     "dep:objc2-core-graphics",
     "dep:objc2-foundation",
+    "dep:sha2",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
     "dep:parking_lot",
@@ -297,7 +298,10 @@ bytemuck = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-core-foundation = { workspace = true, optional = true }
 objc2-core-graphics = { workspace = true, optional = true }
-objc2-foundation = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true, features = ["NSBundle"] }
+sha2 = { version = "0.11", optional = true }
+tempfile.workspace = true
+tracing = "0.1"
 objc2-metal = { workspace = true, optional = true }
 objc2-quartz-core = { workspace = true, optional = true }
 

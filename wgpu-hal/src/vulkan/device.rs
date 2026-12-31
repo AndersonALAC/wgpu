@@ -2211,6 +2211,7 @@ impl crate::Device for super::Device {
         }
 
         self.counters.render_pipelines.add(1);
+        self.counters.render_pipeline_creations.add(1);
 
         Ok(super::RenderPipeline {
             raw,
@@ -2269,6 +2270,7 @@ impl crate::Device for super::Device {
         }
 
         self.counters.compute_pipelines.add(1);
+        self.counters.compute_pipeline_creations.add(1);
 
         Ok(super::ComputePipeline { raw })
     }

@@ -1484,10 +1484,8 @@ impl Queue {
                         // backend), so a Transit buffer without a memory-initialization clear is
                         // empty: drop it instead of committing an empty native command buffer
                         // (Neko quick slider route: about 870 per second, almost all empty).
-                        if self.device.backend() == wgt::Backend::Metal
-                            && !buffer_clears
-                            && !texture_clears
-                        {
+                        let implicit_barriers = self.device.backend() == wgt::Backend::Metal;
+                        if implicit_barriers && !buffer_clears && !texture_clears {
                             baked.encoder.discard_open();
                         } else if let Err(e) = baked.encoder.close_and_push_front() {
                             break 'error Err(e.into());
@@ -1497,24 +1495,30 @@ impl Queue {
                         // Note: we could technically do it after all of the command buffers,
                         // but here we have a command encoder by hand, so it's easier to use it.
                         if !used_surface_textures.is_empty() {
-                            if let Err(e) = baked.encoder.open_pass(hal_label(
-                                Some("(wgpu internal) Present"),
-                                self.device.instance_flags,
-                            )) {
-                                break 'error Err(e.into());
-                            }
-                            let texture_barriers = trackers
+                            // Metal tracks hazards and records no transition. Still advance the
+                            // device tracker, and let the last real buffer carry the submit fence.
+                            let barriers = trackers
                                 .textures
                                 .set_from_usage_scope_and_drain_transitions(
                                     &used_surface_textures,
                                     &submission.snatch_guard,
-                                )
-                                .collect::<Vec<_>>();
-                            unsafe {
-                                baked.encoder.raw.transition_textures(&texture_barriers);
-                            };
-                            if let Err(e) = baked.encoder.close() {
-                                break 'error Err(e.into());
+                                );
+                            if implicit_barriers {
+                                barriers.for_each(drop);
+                            } else {
+                                if let Err(e) = baked.encoder.open_pass(hal_label(
+                                    Some("(wgpu internal) Present"),
+                                    self.device.instance_flags,
+                                )) {
+                                    break 'error Err(e.into());
+                                }
+                                let texture_barriers = barriers.collect::<Vec<_>>();
+                                unsafe {
+                                    baked.encoder.raw.transition_textures(&texture_barriers);
+                                };
+                                if let Err(e) = baked.encoder.close() {
+                                    break 'error Err(e.into());
+                                }
                             }
                             used_surface_textures = track::TextureUsageScope::default();
                         }

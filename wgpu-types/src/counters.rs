@@ -114,6 +114,10 @@ pub struct HalCounters {
     // TrackPaint: cumulative successful native creations, separate from live object counts.
     // Metal supplies these; other backends explicitly report unsupported rather than zero work.
     pub creation_tracking_supported: bool,
+    pub air_hits: InternalCounter,
+    pub air_misses: InternalCounter,
+    pub archive_hits: InternalCounter,
+    pub archive_misses: InternalCounter,
     pub render_pipeline_creations: InternalCounter,
     pub compute_pipeline_creations: InternalCounter,
     pub bind_group_layout_creations: InternalCounter,
