@@ -2274,6 +2274,17 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::PipelineCacheDescriptor<'_>,
     ) -> Result<super::PipelineCache, crate::PipelineCacheError> {
+        if self
+            .shared
+            .private_caps
+            .instance_flags
+            .contains(wgt::InstanceFlags::DEBUG)
+        {
+            // D3DCOMPILE_DEBUG / DXC_ARG_DEBUG embeds a random PDB GUID per compile,
+            // so D3D12 pipeline libraries cannot match debug PSOs across processes and
+            // storing them would bloat or overwrite the release cache file.
+            return Ok(super::PipelineCache::disabled());
+        }
         Ok(super::PipelineCache::new(&self.raw, desc.data))
     }
     fn pipeline_cache_validation_key(&self) -> Option<[u8; 16]> {

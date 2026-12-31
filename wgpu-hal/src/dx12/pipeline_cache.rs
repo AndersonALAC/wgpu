@@ -39,6 +39,10 @@ struct Dx12PipelineCacheInner {
 }
 
 impl PipelineCache {
+    pub(super) fn disabled() -> Self {
+        Self(None)
+    }
+
     pub(super) fn new(device: &ID3D12Device, data: Option<&[u8]>) -> Self {
         let Ok(device) = device.cast::<ID3D12Device1>() else {
             return Self(None);
