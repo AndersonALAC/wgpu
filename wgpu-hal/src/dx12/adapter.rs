@@ -870,6 +870,18 @@ impl super::Adapter {
             0
         };
 
+        let mut cache = Direct3D12::D3D12_FEATURE_DATA_SHADER_CACHE::default();
+        if device.cast::<Direct3D12::ID3D12Device1>().is_ok()
+            && unsafe { device.CheckFeatureSupport(
+                Direct3D12::D3D12_FEATURE_SHADER_CACHE,
+                <*mut _>::cast(&mut cache),
+                size_of_val(&cache) as u32,
+            ) }.is_ok()
+            && cache.SupportFlags.contains(Direct3D12::D3D12_SHADER_CACHE_SUPPORT_LIBRARY)
+        {
+            features |= wgt::Features::PIPELINE_CACHE;
+        }
+
         Some(crate::ExposedAdapter {
             adapter: super::Adapter {
                 raw: adapter,

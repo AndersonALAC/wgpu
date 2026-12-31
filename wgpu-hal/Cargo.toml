@@ -137,6 +137,7 @@ gles = [
 ]
 ## Enables the DX12 backend when targeting Windows.
 dx12 = [
+    "dep:sha2",
     "dep:arrayvec",
     "dep:bit-set",
     "dep:bytemuck",
@@ -206,6 +207,7 @@ required-features = ["gles"]
 #####################
 
 [dependencies]
+sha2 = { version = "0.11", optional = true }
 naga.workspace = true
 wgpu-naga-bridge.workspace = true
 naga-types = { workspace = true }
@@ -298,8 +300,7 @@ bytemuck = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-core-foundation = { workspace = true, optional = true }
 objc2-core-graphics = { workspace = true, optional = true }
-objc2-foundation = { workspace = true, optional = true, features = ["NSBundle"] }
-sha2 = { version = "0.11", optional = true }
+objc2-foundation = { workspace = true, optional = true, features = ["NSBundle", "NSData"] }
 tempfile.workspace = true
 tracing = "0.1"
 objc2-metal = { workspace = true, optional = true }

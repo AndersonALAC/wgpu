@@ -5,7 +5,9 @@ use objc2_foundation::{NSArray, NSError, NSProcessInfo, NSString, NSURL};
 use objc2_metal::{MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice, MTLPipelineOption};
 use parking_lot::{Mutex, RwLock};
 use std::{
-    path::Path,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -20,12 +22,97 @@ pub(super) struct StageOne {
 }
 
 type Archive = ProtocolObject<dyn MTLBinaryArchive>;
+const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const PREFIX: &str = "trackpaint-mtl-archive-";
+
+#[derive(Debug)]
+struct Snapshot {
+    archive: Retained<Archive>,
+    path: PathBuf,
+    len: u64,
+}
+
+fn eviction(lengths: impl ExactSizeIterator<Item = u64> + DoubleEndedIterator) -> Option<usize> {
+    let count = lengths.len();
+    if count > MAX_SNAPSHOTS {
+        return lengths
+            .enumerate()
+            .skip(1)
+            .rev()
+            .min_by_key(|&(_, len)| len)
+            .map(|(i, _)| i);
+    }
+    (count > 1 && lengths.sum::<u64>() > MAX_TOTAL_BYTES).then(|| count - 1)
+}
+
+fn sweep(root: &Path) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(PREFIX)
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+            || !entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 86400)
+        {
+            continue;
+        }
+        // A suspended process can still own an old directory.
+        match fs::File::open(entry.path().join("active")) {
+            Ok(file) => {
+                if file.try_lock().is_ok() {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn snapshot_dir() -> io::Result<(tempfile::TempDir, fs::File)> {
+    sweep(&std::env::temp_dir());
+    let dir = tempfile::Builder::new().prefix(PREFIX).tempdir()?;
+    let lease = fs::File::create(dir.path().join("active"))?;
+    lease.try_lock()?;
+    Ok((dir, lease))
+}
+
+fn publish(
+    dir: &Path,
+    seq: u64,
+    write: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<(PathBuf, u64)> {
+    let staging = dir.join(std::format!("staging-{seq}.metallib"));
+    let path = dir.join(std::format!("snap-{seq}.metallib"));
+    write(&staging)?;
+    let len = fs::metadata(&staging)?.len();
+    fs::rename(staging, &path)?;
+    Ok((path, len))
+}
+
+fn assemble(files: &[(PathBuf, u64)]) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(files.iter().map(|(_, n)| 8 + *n as usize).sum());
+    for (path, len) in files {
+        bytes.extend(len.to_le_bytes());
+        let start = bytes.len();
+        fs::File::open(path)?.take(*len).read_to_end(&mut bytes)?;
+        if bytes.len() - start != *len as usize {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug)]
 struct State {
     // Metal can reject re-packing a loaded archive with new render functions
     // ("expecting fragment stage"). Keep the original snapshots immutable.
-    loaded: Vec<Retained<Archive>>,
-    bytes: Vec<u8>,
+    loaded: Vec<Snapshot>,
+    next_seq: u64,
     archive: Retained<Archive>,
     dirty: bool,
     retry: Option<Retained<Archive>>,
@@ -39,6 +126,8 @@ unsafe impl Sync for State {}
 struct Inner {
     state: RwLock<State>,
     serialize_lock: Mutex<()>,
+    snap_dir: tempfile::TempDir,
+    _lease: fs::File,
 }
 
 #[derive(Debug)]
@@ -68,22 +157,21 @@ impl PipelineCache {
         if !device.shared.private_caps.supports_binary_archives {
             return Self(None);
         }
-        let open = |data: Option<&[u8]>| -> Result<_, std::io::Error> {
+        let Ok((snap_dir, lease)) =
+            snapshot_dir().map_err(|e| log::warn!("Metal snapshot directory: {e}"))
+        else {
+            return Self(None);
+        };
+        let open = |path: Option<&Path>| {
             let desc = MTLBinaryArchiveDescriptor::new();
-            let temp;
-            if let Some(data) = data {
-                temp = tempfile::tempdir()?;
-                let path = temp.path().join("archive");
-                let staging = temp.path().join("staging");
-                std::fs::write(&staging, data)?;
-                std::fs::rename(staging, &path)?;
-                desc.setUrl(Some(&url(&path)));
+            if let Some(path) = path {
+                desc.setUrl(Some(&url(path)));
             }
             device
                 .shared
                 .device
                 .newBinaryArchiveWithDescriptor_error(&desc)
-                .map_err(|e| std::io::Error::other(std::format!("{e:?}")))
+                .map_err(|e| io::Error::other(std::format!("{e:?}")))
         };
         let Ok(archive) = open(None).map_err(|e| log::warn!("Metal archive unavailable: {e}"))
         else {
@@ -91,7 +179,7 @@ impl PipelineCache {
         };
         let mut state = State {
             loaded: Vec::new(),
-            bytes: Vec::new(),
+            next_seq: 0,
             archive,
             dirty: false,
             retry: None,
@@ -99,6 +187,7 @@ impl PipelineCache {
         // Length-prefixed native snapshots, newest first. Bound the number of
         // libraries consulted per lookup across app upgrades.
         let mut data = data.unwrap_or_default();
+        let mut total = 0;
         while !data.is_empty() && state.loaded.len() < MAX_SNAPSHOTS {
             let Some((len, rest)) = data.split_first_chunk::<8>() else {
                 break;
@@ -109,10 +198,20 @@ impl PipelineCache {
             let Some((blob, rest)) = rest.split_at_checked(size) else {
                 break;
             };
-            match open(Some(blob)) {
-                Ok(loaded) => {
-                    state.loaded.push(loaded);
-                    state.bytes.extend_from_slice(&data[..8 + size]);
+            if size == 0 || (total > 0 && total + size as u64 > MAX_TOTAL_BYTES) {
+                break;
+            }
+            let seq = state.next_seq;
+            state.next_seq += 1;
+            match publish(snap_dir.path(), seq, |p| fs::write(p, blob)).and_then(|(path, len)| {
+                let archive = open(Some(&path)).inspect_err(|_| {
+                    let _ = fs::remove_file(&path);
+                })?;
+                Ok(Snapshot { archive, path, len })
+            }) {
+                Ok(snapshot) => {
+                    total += snapshot.len;
+                    state.loaded.push(snapshot);
                 }
                 Err(e) => log::warn!("Cannot open Metal archive: {e}"),
             }
@@ -121,6 +220,8 @@ impl PipelineCache {
         Self(Some(Arc::new(Inner {
             state: RwLock::new(state),
             serialize_lock: Mutex::new(()),
+            snap_dir,
+            _lease: lease,
         })))
     }
 
@@ -128,67 +229,96 @@ impl PipelineCache {
         let inner = self.0.as_ref()?;
         let _serialize = inner.serialize_lock.lock();
         // Retry a failed snapshot before rotating any newer additions.
-        let mut state = inner.state.write();
         loop {
+            let mut state = inner.state.write();
             let retrying = state.retry.is_some();
-            let snapshot = if let Some(snapshot) = state.retry.take() {
-                snapshot
+            let archive = if let Some(retry) = state.retry.take() {
+                retry
             } else if state.dirty {
-                let fresh = state
-                    .archive
-                    .device()
+                let device = state.archive.device();
+                drop(state);
+                let fresh = device
                     .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
                     .map_err(|e| log::warn!("Cannot rotate Metal archive: {e:?}"))
                     .ok()?;
+                state = inner.state.write();
                 state.dirty = false;
                 core::mem::replace(&mut state.archive, fresh)
             } else {
-                return Some(state.bytes.clone());
+                break;
             };
+            let seq = state.next_seq;
+            state.next_seq += 1;
             drop(state);
-
-            let data = (|| {
-                let temp = tempfile::tempdir()?;
-                let path = temp.path().join("archive");
-                snapshot
-                    .serializeToURL_error(&url(&path))
-                    .map_err(|e| std::io::Error::other(std::format!("{e:?}")))?;
-                std::fs::read(path)
-            })();
-            let data = match data {
-                Ok(data) => data,
+            let result = publish(inner.snap_dir.path(), seq, |path| {
+                archive
+                    .serializeToURL_error(&url(path))
+                    .map_err(|e| io::Error::other(std::format!("{e:?}")))
+            });
+            let (path, len) = match result {
+                Ok(file) => file,
                 Err(e) => {
                     log::warn!("Metal archive save failed: {e}");
-                    inner.state.write().retry = Some(snapshot);
+                    inner.state.write().retry = Some(archive);
                     return None;
                 }
             };
-
-            // Only data() accesses bytes. Keep large copies off the lookup lock.
-            let previous = core::mem::take(&mut inner.state.write().bytes);
-            let mut end = 0;
-            for _ in 1..MAX_SNAPSHOTS {
-                if end == previous.len() {
-                    break;
-                }
-                let len = u64::from_le_bytes(previous[end..end + 8].try_into().unwrap());
-                end += 8 + len as usize;
+            let mut retired = Vec::new();
+            let mut state = inner.state.write();
+            state.loaded.insert(0, Snapshot { archive, path, len });
+            while let Some(i) = eviction(state.loaded.iter().map(|s| s.len)) {
+                retired.push(state.loaded.remove(i));
             }
-            let mut output = Vec::with_capacity(8 + data.len() + end);
-            output.extend_from_slice(&(data.len() as u64).to_le_bytes());
-            output.extend_from_slice(&data);
-            output.extend_from_slice(&previous[..end]);
-
-            state = inner.state.write();
-            state.loaded.insert(0, snapshot);
-            state.loaded.truncate(MAX_SNAPSHOTS);
-            state.bytes = output;
-            if !retrying || !state.dirty {
-                drop(state);
-                return Some(inner.state.read().bytes.clone());
+            let rotate_again = retrying && state.dirty;
+            drop(state);
+            for Snapshot { archive, path, .. } in retired {
+                drop(archive);
+                let _ = fs::remove_file(path);
+            }
+            if !rotate_again {
+                break;
             }
         }
+        // serialize_lock pins the files while lookups and additions continue.
+        let files: Vec<_> = inner
+            .state
+            .read()
+            .loaded
+            .iter()
+            .map(|s| (s.path.clone(), s.len))
+            .collect();
+        assemble(&files)
+            .map_err(|e| log::warn!("Cannot read Metal snapshots: {e}"))
+            .ok()
     }
+}
+
+#[test]
+fn retention() {
+    let mut sizes = alloc::vec![1000];
+    for n in 1..=32 {
+        sizes.insert(0, n);
+        while let Some(i) = eviction(sizes.iter().copied()) {
+            sizes.remove(i);
+        }
+        assert_eq!(sizes.last(), Some(&1000));
+        assert_eq!(sizes[0], n);
+    }
+    assert_eq!(sizes.len(), 16);
+    assert_eq!(eviction([MAX_TOTAL_BYTES, 1].into_iter()), Some(1));
+    assert_eq!(eviction([MAX_TOTAL_BYTES + 1].into_iter()), None);
+}
+#[test]
+fn file_lifetime() {
+    let (dir, _lease) = snapshot_dir().unwrap();
+    let file = publish(dir.path(), 0, |p| fs::write(p, b"abc")).unwrap();
+    assert!(file.0.exists());
+    assert_eq!(
+        assemble(core::slice::from_ref(&file)).unwrap(),
+        b"\x03\0\0\0\0\0\0\0abc"
+    );
+    drop(dir);
+    assert!(!file.0.exists());
 }
 
 impl super::Device {
@@ -215,6 +345,7 @@ impl super::Device {
                 let archives: Vec<_> = read
                     .loaded
                     .iter()
+                    .map(|snapshot| &snapshot.archive)
                     .chain(&read.retry)
                     .chain(core::iter::once(&read.archive))
                     .map(|archive| &**archive)

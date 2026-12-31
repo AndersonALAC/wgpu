@@ -149,22 +149,13 @@ impl<'a> RenderPipelineStateStream<'a> {
         self.bytes.extend_from_slice(slice);
     }
 
-    /// Creates a pipeline state object from the stream.
-    ///
-    /// Safety:
-    /// - All unsafety invariants required by [`ID3D12Device2::CreatePipelineState`] must be upheld by the caller.
-    pub unsafe fn create_pipeline_state(
-        &mut self,
-        device: &ID3D12Device2,
-    ) -> windows::core::Result<ID3D12PipelineState> {
-        let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+    /// The caller keeps the stream and its backing descriptors alive across
+    /// both library lookup and native creation.
+    pub fn descriptor(&mut self) -> D3D12_PIPELINE_STATE_STREAM_DESC {
+        D3D12_PIPELINE_STATE_STREAM_DESC {
             SizeInBytes: self.bytes.len(),
             pPipelineStateSubobjectStream: self.bytes.as_mut_ptr().cast(),
-        };
-
-        // Safety: lifetime on Self preserved the contents
-        // of the stream. Other unsafety invariants are upheld by the caller.
-        unsafe { device.CreatePipelineState(&stream_desc) }
+        }
     }
 }
 

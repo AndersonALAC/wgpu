@@ -85,6 +85,7 @@ mod descriptor;
 mod device;
 mod device_creation;
 mod instance;
+mod pipeline_cache;
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
@@ -956,6 +957,7 @@ impl PassState {
             resolves: ArrayVec::new(),
             layout: PipelineLayoutShared {
                 signature: None,
+                signature_key: [0;32],
                 total_root_elements: 0,
                 special_constants: None,
                 immediates_info: None,
@@ -1285,6 +1287,7 @@ struct DynamicStorageBufferOffsets {
 
 #[derive(Debug, Clone)]
 struct PipelineLayoutShared {
+    signature_key: [u8;32],
     signature: Option<Direct3D12::ID3D12RootSignature>,
     total_root_elements: RootIndex,
     special_constants: Option<PipelineLayoutSpecialConstants>,
@@ -1400,8 +1403,7 @@ pub struct RayTracingPipeline {}
 
 impl crate::DynRayTracingPipeline for RayTracingPipeline {}
 
-#[derive(Debug)]
-pub struct PipelineCache;
+pub use pipeline_cache::PipelineCache;
 
 impl crate::DynPipelineCache for PipelineCache {}
 

@@ -1,5 +1,7 @@
 //! TrackPaint AIR libraries keyed by the exact unsalted Naga output.
-use alloc::{string::ToString, vec::Vec};
+use alloc::string::ToString;
+use objc2::rc::Retained;
+use objc2_foundation::{NSData, NSDataReadingOptions, NSString};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -11,10 +13,38 @@ use std::{
 const HEADER: usize = 12;
 const ENTRY: usize = 44;
 
-struct PrecompiledAirPack(Vec<u8>);
+struct PrecompiledAirPack(Retained<NSData>);
+
+// SAFETY: The immutable NSData (mapped when safe) is never mutated. The static
+// OnceLock retains it for the lifetime of all shared, read-only payload slices.
+unsafe impl Send for PrecompiledAirPack {}
+unsafe impl Sync for PrecompiledAirPack {}
 
 impl PrecompiledAirPack {
-    fn parse(bytes: Vec<u8>) -> Option<Self> {
+    fn open(path: &Path) -> Option<Self> {
+        let pack = Self(
+            NSData::dataWithContentsOfFile_options_error(
+                &NSString::from_str(path.to_str()?),
+                NSDataReadingOptions::MappedIfSafe,
+            )
+            .ok()?,
+        );
+        Self::parse_slice(pack.bytes()?)?;
+        Some(pack)
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        let len = self.0.len();
+        if !(HEADER..=isize::MAX as usize).contains(&len) {
+            return None;
+        }
+        // SAFETY: immutable owner outlives the borrow. objc2 checks for null
+        // before constructing the slice, returning an empty slice on null.
+        let bytes = unsafe { self.0.as_bytes_unchecked() };
+        (bytes.len() == len).then_some(bytes)
+    }
+
+    fn parse_slice(bytes: &[u8]) -> Option<()> {
         if bytes.get(..8)? != b"TPAR0001" {
             return None;
         }
@@ -34,17 +64,18 @@ impl PrecompiledAirPack {
             }
             end = offset.checked_add(len)?;
         }
-        (end == bytes.len()).then_some(Self(bytes))
+        (end == bytes.len()).then_some(())
     }
 
     fn lookup(&self, key: &[u8; 32]) -> Option<&[u8]> {
+        let bytes = self.bytes()?;
         // parse validated every row and payload before publishing this immutable buffer.
-        let count = u32::from_le_bytes(self.0[8..HEADER].try_into().ok()?) as usize;
-        let (rows, _) = self.0[HEADER..HEADER + count * ENTRY].as_chunks::<ENTRY>();
+        let count = u32::from_le_bytes(bytes[8..HEADER].try_into().ok()?) as usize;
+        let (rows, _) = bytes[HEADER..HEADER + count * ENTRY].as_chunks::<ENTRY>();
         let row = &rows[rows.binary_search_by(|r| r[..32].cmp(key)).ok()?];
         let start = u64::from_le_bytes(row[32..40].try_into().ok()?) as usize;
         let len = u32::from_le_bytes(row[40..].try_into().ok()?) as usize;
-        Some(&self.0[start..start + len])
+        Some(&bytes[start..start + len])
     }
 }
 
@@ -115,7 +146,34 @@ pub(super) fn library(source: &[u8]) -> Option<&'static [u8]> {
     {
         return None;
     }
-    PACK.get_or_init(|| PrecompiledAirPack::parse(fs::read(pack_path()?).ok()?))
+    PACK.get_or_init(|| PrecompiledAirPack::open(&pack_path()?))
         .as_ref()?
         .lookup(&key)
+}
+
+#[test]
+fn mapped_pack_codec() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut data = b"TPAR0001".to_vec();
+    data.extend(2u32.to_le_bytes());
+    for i in 0..2u64 {
+        data.extend([i as u8; 32]);
+        data.extend((100 + i).to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+    }
+    data.extend([7, 8]);
+    fs::write(file.path(), &data).unwrap();
+    let pack = PrecompiledAirPack::open(file.path()).unwrap();
+    assert_eq!(pack.lookup(&[1; 32]), Some(&[8][..]));
+    assert!(pack.lookup(&[2; 32]).is_none());
+    for n in 0..data.len() {
+        assert!(PrecompiledAirPack::parse_slice(&data[..n]).is_none());
+    }
+    for i in [0, 8, 44, 52, 88] {
+        let mut bad = data.clone();
+        bad[i] ^= 1;
+        assert!(PrecompiledAirPack::parse_slice(&bad).is_none());
+    }
+    data[56..88].fill(0);
+    assert!(PrecompiledAirPack::parse_slice(&data).is_none());
 }
